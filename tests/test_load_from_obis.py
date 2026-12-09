@@ -477,7 +477,7 @@ class TestFetchEovsFromTaxonomy:
     def _tag(*taxa, groups=GROUPS):
         with patch(
             f"{_MODULE}._read_parquet_taxa",
-            return_value={aid: (records, lineage) for (aid, lineage), records in taxa},
+            return_value=dict(taxa),
         ), patch(
             f"{_MODULE}._map_worms",
             side_effect=lambda _fetch, ids: {i: groups[i] for i in ids if i in groups},
@@ -485,36 +485,30 @@ class TestFetchEovsFromTaxonomy:
             return fetch_eovs_from_taxonomy("dataset")
 
     def test_lineage_rules_match_any_ancestor_rank(self):
-        assert self._tag((COD, 10), (TURTLE, 10)) == [
+        assert self._tag(COD, TURTLE) == [
             "fishAbundanceAndDistribution",
             "seaTurtlesAbundanceAndDistribution",
         ]
 
     def test_excluded_lineage_is_not_an_invertebrate(self):
         # Cod is in Animalia but also in the excluded Vertebrata.
-        assert "invertebrateAbundanceAndDistribution" not in self._tag((COD, 10))
+        assert "invertebrateAbundanceAndDistribution" not in self._tag(COD)
 
     def test_functional_group_rules_use_worms_traits(self):
-        result = self._tag((CALANUS, 10), (SCALLOP, 10))
+        result = self._tag(CALANUS, SCALLOP)
         assert "zooplanktonBiomassAndDiversity" in result
         assert "invertebrateAbundanceAndDistribution" in result
 
     def test_taxon_without_traits_matches_no_trait_rule(self):
         # Animalia but no fetched functional groups (missing or failed).
-        assert self._tag((SCALLOP, 10), groups={}) == ["other"]
+        assert self._tag(SCALLOP, groups={}) == ["other"]
 
-    def test_cover_eov_below_dataset_share_is_dropped(self):
-        # Seagrass at 1% of records: incidental, not a seagrass survey.
-        assert "seagrassCoverAndComposition" not in self._tag((COD, 99), (ZOSTERA, 1))
-
-    def test_cover_eov_at_dataset_share_is_kept(self):
-        assert "seagrassCoverAndComposition" in self._tag((COD, 95), (ZOSTERA, 5))
-
-    def test_rule_without_threshold_counts_a_single_record(self):
-        assert "seaTurtlesAbundanceAndDistribution" in self._tag((COD, 9999), (TURTLE, 1))
+    def test_bycatch_taxa_tag_the_dataset_too(self):
+        # A fish survey that also recorded a seagrass taxon covers seagrass.
+        assert "seagrassCoverAndComposition" in self._tag(COD, ZOSTERA)
 
     def test_unmatched_taxa_fall_back_to_other(self):
-        assert self._tag(((999999, (99999,)), 10)) == ["other"]
+        assert self._tag((999999, (99999,))) == ["other"]
 
     def test_failed_taxa_read_returns_nothing(self):
         with patch(f"{_MODULE}._read_parquet_taxa", return_value=None), patch(
@@ -527,8 +521,8 @@ class TestApiTaxaFallback:
     def test_pages_the_checklist_and_takes_lineage_from_worms(self, monkeypatch):
         monkeypatch.setattr(f"{_MODULE}._CHECKLIST_PAGE_SIZE", 2)
         pages = [
-            {"results": [{"taxonID": 1, "records": 5}, {"taxonID": 2, "records": 7}]},
-            {"results": [{"taxonID": 3, "records": 1}]},
+            {"results": [{"taxonID": 1}, {"taxonID": 2}]},
+            {"results": [{"taxonID": 3}]},
         ]
         responses = [MagicMock(**{"json.return_value": page}) for page in pages]
         with patch_obis_get(side_effect=responses) as mock_get, patch(
@@ -536,7 +530,7 @@ class TestApiTaxaFallback:
         ):
             taxa = obis_module._fetch_api_taxa("dataset")
         assert [c.kwargs["params"]["skip"] for c in mock_get.call_args_list] == [0, 2]
-        assert taxa == {1: (5, (10, 1)), 2: (7, ()), 3: (1, (30, 3))}
+        assert taxa == {1: (10, 1), 2: (), 3: (30, 3)}
 
 
 class TestWorms:
@@ -1148,16 +1142,11 @@ class TestMappingFile:
         with pytest.raises(obis_module.ObisMappingError, match=message):
             obis_module._validate_obis_mapping(mapping)
 
-    @pytest.mark.parametrize(
-        "rule,message",
-        [
-            ({"aphia_ids": [1], "typo_ids": [2]}, "unknown keys"),
-            ({"aphia_ids": [1], "dataset_min_fraction": 5}, r"fraction in \[0, 1\)"),
-        ],
-    )
-    def test_eov_taxa_validation_rejects_broken_rules(self, rule, message):
-        with pytest.raises(obis_module.ObisMappingError, match=message):
-            obis_module._validate_eov_taxa({"fishAbundanceAndDistribution": rule})
+    def test_eov_taxa_validation_rejects_unknown_rule_keys(self):
+        with pytest.raises(obis_module.ObisMappingError, match="unknown keys"):
+            obis_module._validate_eov_taxa(
+                {"fishAbundanceAndDistribution": {"aphia_ids": [1], "typo_ids": [2]}}
+            )
 
     def test_unmapped_transform_and_handler_names_are_rejected(self):
         for key, value, message in [

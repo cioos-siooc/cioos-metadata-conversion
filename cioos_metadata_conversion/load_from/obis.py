@@ -2,7 +2,6 @@ import concurrent.futures
 import copy
 import json
 import re
-from collections import Counter
 from pathlib import Path
 
 import requests
@@ -111,8 +110,8 @@ _RANK_ID_FIELDS = (
 
 
 def _read_parquet_taxa(dataset_id):
-    """{AphiaID: (records, ancestor AphiaIDs)} from the per-dataset parquet, or
-    None to signal the caller to fall back to the API."""
+    """{AphiaID: ancestor AphiaIDs} from the per-dataset parquet, or None to
+    signal the caller to fall back to the API."""
     con = _get_duckdb_connection()
     if con is None:
         return None
@@ -126,7 +125,7 @@ def _read_parquet_taxa(dataset_id):
         }
         ranks = ", ".join(f'interpreted."{f}"' for f in _RANK_ID_FIELDS if f in present)
         rows = con.execute(
-            f"SELECT interpreted.aphiaid, count(*), any_value([{ranks}]) "
+            f"SELECT interpreted.aphiaid, any_value([{ranks}]) "
             "FROM read_parquet(?) WHERE interpreted.aphiaid IS NOT NULL "
             "GROUP BY interpreted.aphiaid",
             [url],
@@ -137,35 +136,31 @@ def _read_parquet_taxa(dataset_id):
         )
         return None
     return {
-        aphia_id: (records, tuple(i for i in lineage if i is not None))
-        for aphia_id, records, lineage in rows
+        aphia_id: tuple(i for i in lineage if i is not None)
+        for aphia_id, lineage in rows
     }
 
 
 def _fetch_api_taxa(dataset_id):
     """Same shape as _read_parquet_taxa, from the checklist API plus WoRMS."""
-    records = {}
+    aphia_ids = []
     while True:
         response = _get_session().get(
             OBIS_CHECKLIST_URL,
             params={
                 "datasetid": dataset_id,
                 "size": _CHECKLIST_PAGE_SIZE,
-                "skip": len(records),
+                "skip": len(aphia_ids),
             },
             timeout=_HTTP_TIMEOUT,
         )
         response.raise_for_status()
         page = response.json().get("results") or []
-        for taxon in page:
-            records[taxon["taxonID"]] = taxon.get("records") or 0
+        aphia_ids += [taxon["taxonID"] for taxon in page]
         if len(page) < _CHECKLIST_PAGE_SIZE:
             break
-    lineages = _map_worms(_worms_lineage, records)
-    return {
-        aphia_id: (n, lineages.get(aphia_id) or ())
-        for aphia_id, n in records.items()
-    }
+    lineages = _map_worms(_worms_lineage, aphia_ids)
+    return {aphia_id: lineages.get(aphia_id) or () for aphia_id in aphia_ids}
 
 
 _WORMS_CACHE = {}
@@ -498,21 +493,11 @@ def _validate_eov_taxa(rules):
     """Rule semantics: a taxon belongs to an EOV when the taxon or an ancestor
     is in aphia_ids (empty = any), neither is in exclude_aphia_ids, and one of
     its adult/unstaged WoRMS functional groups equals or sits below a listed
-    one (empty = any). dataset_min_fraction is the share of the dataset's
-    taxon-resolved records needed to tag the whole dataset."""
+    one (empty = any)."""
     for eov, rule in rules.items():
-        unknown = set(rule) - {
-            "aphia_ids", "exclude_aphia_ids", "functional_groups",
-            "dataset_min_fraction",
-        }
+        unknown = set(rule) - {"aphia_ids", "exclude_aphia_ids", "functional_groups"}
         if unknown:
             raise ObisMappingError(f"{_EOV_TAXA_PATH.name}: {eov} has unknown keys {sorted(unknown)}")
-        fraction = rule.get("dataset_min_fraction", 0)
-        if not isinstance(fraction, (int, float)) or not 0 <= fraction < 1:
-            raise ObisMappingError(
-                f"{_EOV_TAXA_PATH.name}: {eov}.dataset_min_fraction must be a "
-                f"fraction in [0, 1), got {fraction!r}"
-            )
     return rules
 
 
@@ -733,8 +718,8 @@ def _groups_match(rule, groups):
 
 
 def fetch_eovs_from_taxonomy(dataset_id):
-    """Tag an OBIS dataset with the EOVs of resources/eov_taxa.json whose taxa
-    account for at least the rule's dataset_min_fraction of its records."""
+    """Tag an OBIS dataset with every EOV of resources/eov_taxa.json that one
+    of its taxa matches, incidental records included."""
     if not dataset_id:
         return []
 
@@ -756,7 +741,7 @@ def fetch_eovs_from_taxonomy(dataset_id):
             for eov, rule in EOV_TAXA.items()
             if _lineage_matches(rule, {aphia_id, *lineage})
         ]
-        for aphia_id, (_records, lineage) in taxa.items()
+        for aphia_id, lineage in taxa.items()
     }
     groups = _map_worms(
         _worms_functional_groups,
@@ -767,17 +752,13 @@ def fetch_eovs_from_taxonomy(dataset_id):
         ],
     )
 
-    total_records = sum(records for records, _lineage in taxa.values())
-    eov_records = Counter()
-    for aphia_id, eovs in candidates.items():
-        for eov in eovs:
-            if _groups_match(EOV_TAXA[eov], groups.get(aphia_id, ())):
-                eov_records[eov] += taxa[aphia_id][0]
-
     eovs = sorted(
-        eov
-        for eov, records in eov_records.items()
-        if records / total_records >= EOV_TAXA[eov].get("dataset_min_fraction", 0)
+        {
+            eov
+            for aphia_id, matches in candidates.items()
+            for eov in matches
+            if _groups_match(EOV_TAXA[eov], groups.get(aphia_id, ()))
+        }
     )
     # CIOOS requires at least one EOV.
     if not eovs:
