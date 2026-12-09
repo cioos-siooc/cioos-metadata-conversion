@@ -1,3 +1,4 @@
+import concurrent.futures
 import copy
 import json
 import re
@@ -15,8 +16,12 @@ except ImportError:  # pragma: no cover - duckdb is a declared dependency
     duckdb = None
 
 OBIS_API_BASE = "https://api.obis.org/v3/dataset"
-OBIS_FACET_URL = "https://api.obis.org/v3/facet"
 OBIS_OCCURRENCE_URL = "https://api.obis.org/v3/occurrence"
+OBIS_CHECKLIST_URL = "https://api.obis.org/v3/checklist"
+WORMS_REST_URL = "https://www.marinespecies.org/rest"
+# Larger checklist pages silently come back short.
+_CHECKLIST_PAGE_SIZE = 5000
+_WORMS_WORKERS = 8
 
 # OBIS publishes one anonymous GeoParquet file per dataset. Reading the class /
 # samplingProtocol / eMoF signals directly from this file is much faster and
@@ -88,32 +93,134 @@ def _obis_parquet_url(dataset_id):
     return OBIS_PARQUET_URL_TEMPLATE.format(dataset_id=dataset_id)
 
 
-def _read_parquet_class_counts(dataset_id):
-    """Read class-level record counts from the per-dataset OBIS parquet.
+# interpreted.<rank>id columns of the OBIS parquet: the AphiaIDs of a record's
+# WoRMS ancestors, including the odd ranks the EOV rules use (Osteichthyes is a
+# parvphylum, Chelonioidea a superfamily). The checklist API omits some of them.
+_RANK_ID_FIELDS = (
+    "superdomainid", "domainid", "kingdomid", "subkingdomid", "infrakingdomid",
+    "phylumid", "phylum (division)id", "divisionid", "subphylumid",
+    "subphylum (subdivision)id", "subdivisionid", "infraphylumid",
+    "parvphylumid", "gigaclassid", "megaclassid", "superclassid", "classid",
+    "subclassid", "infraclassid", "subterclassid", "superorderid", "orderid",
+    "suborderid", "infraorderid", "parvorderid", "superfamilyid", "familyid",
+    "subfamilyid", "supertribeid", "tribeid", "subtribeid", "genusid",
+    "subgenusid", "sectionid", "subsectionid", "speciesid", "subspeciesid",
+    "varietyid", "subvarietyid", "formaid", "subformaid",
+)
 
-    Returns a list of {"key": <class>, "records": <count>} dicts mirroring the
-    /v3/facet?facets=class response shape, or None to signal the caller to fall
-    back to the API (parquet missing/404, network error, missing column, or
-    duckdb unavailable).
-    """
+
+def _read_parquet_taxa(dataset_id):
+    """{AphiaID: ancestor AphiaIDs} from the per-dataset parquet, or None to
+    signal the caller to fall back to the API."""
     con = _get_duckdb_connection()
     if con is None:
         return None
     url = _obis_parquet_url(dataset_id)
     try:
+        present = {
+            row[0]
+            for row in con.execute(
+                "DESCRIBE SELECT interpreted.* FROM read_parquet(?)", [url]
+            ).fetchall()
+        }
+        ranks = ", ".join(f'interpreted."{f}"' for f in _RANK_ID_FIELDS if f in present)
         rows = con.execute(
-            'SELECT interpreted."class" AS key, count(*) AS records '
-            "FROM read_parquet(?) "
-            'WHERE interpreted."class" IS NOT NULL '
-            'GROUP BY interpreted."class"',
+            f"SELECT interpreted.aphiaid, any_value([{ranks}]) "
+            "FROM read_parquet(?) WHERE interpreted.aphiaid IS NOT NULL "
+            "GROUP BY interpreted.aphiaid",
             [url],
         ).fetchall()
     except Exception as e:
         logger.debug(
-            f"Parquet class read failed for {dataset_id}: {e}; falling back to API"
+            f"Parquet taxa read failed for {dataset_id}: {e}; falling back to API"
         )
         return None
-    return [{"key": key, "records": records} for key, records in rows]
+    return {
+        aphia_id: tuple(i for i in lineage if i is not None)
+        for aphia_id, lineage in rows
+    }
+
+
+def _fetch_api_taxa(dataset_id):
+    """Same shape as _read_parquet_taxa, from the checklist API plus WoRMS."""
+    aphia_ids = []
+    while True:
+        response = _get_session().get(
+            OBIS_CHECKLIST_URL,
+            params={
+                "datasetid": dataset_id,
+                "size": _CHECKLIST_PAGE_SIZE,
+                "skip": len(aphia_ids),
+            },
+            timeout=_HTTP_TIMEOUT,
+        )
+        response.raise_for_status()
+        page = response.json().get("results") or []
+        aphia_ids += [taxon["taxonID"] for taxon in page]
+        if len(page) < _CHECKLIST_PAGE_SIZE:
+            break
+    lineages = _map_worms(_worms_lineage, aphia_ids)
+    return {aphia_id: lineages.get(aphia_id) or () for aphia_id in aphia_ids}
+
+
+_WORMS_CACHE = {}
+
+
+def _worms_get(path):
+    response = _get_session().get(f"{WORMS_REST_URL}/{path}", timeout=_HTTP_TIMEOUT)
+    if response.status_code == 204 or not response.text.strip():
+        return None
+    response.raise_for_status()
+    return response.json()
+
+
+def _worms_lineage(aphia_id):
+    ancestors = []
+    node = _worms_get(f"AphiaClassificationByAphiaID/{aphia_id}")
+    while node:
+        ancestors.append(node["AphiaID"])
+        node = node.get("child")
+    return tuple(ancestors)
+
+
+def _worms_functional_groups(aphia_id):
+    """Only adult-stage (or stage-less) groups count: a scallop's larva is
+    zooplankton, but a scallop survey is not."""
+    groups = set()
+    for attribute in _worms_get(
+        f"AphiaAttributesByAphiaID/{aphia_id}?include_inherited=true"
+    ) or []:
+        if attribute.get("measurementType") != "Functional group":
+            continue
+        stages = [
+            child.get("measurementValue")
+            for child in attribute.get("children") or []
+            if child.get("measurementType") == "Life stage"
+        ]
+        if (not stages or "adult" in stages) and attribute.get("measurementValue"):
+            groups.add(attribute["measurementValue"])
+    return tuple(sorted(groups))
+
+
+def _map_worms(fetch, aphia_ids):
+    """{AphiaID: fetch(AphiaID)}, cached per process; a failed lookup is
+    logged, left out and retried on the next call."""
+    def cached(aphia_id):
+        key = (fetch.__name__, aphia_id)
+        if key not in _WORMS_CACHE:
+            try:
+                _WORMS_CACHE[key] = fetch(aphia_id)
+            except (requests.RequestException, ValueError) as e:
+                logger.warning(f"WoRMS {fetch.__name__} failed for {aphia_id}: {e}")
+                return aphia_id, None
+        return aphia_id, _WORMS_CACHE[key]
+
+    with concurrent.futures.ThreadPoolExecutor(_WORMS_WORKERS) as pool:
+        return {
+            aphia_id: value
+            for aphia_id, value in pool.map(cached, aphia_ids)
+            if value is not None
+        }
 
 
 def _read_parquet_sampling_protocols(dataset_id):
@@ -252,11 +359,9 @@ def _validate_obis_mapping(mapping):
         ("templates", "associated_resources"),
         ("templates", "distribution"),
         ("contacts", "field_map"),
-        ("eov", "from_taxon_class"),
         ("eov", "from_p01_code"),
         ("eov", "from_measurement_text"),
         ("eov", "guards"),
-        ("eov", "gates"),
         ("platforms", "keywords"),
         ("roles", "obis_to_cioos"),
         ("roles", "valid_cioos_codes"),
@@ -268,14 +373,6 @@ def _validate_obis_mapping(mapping):
             node = node[key]
 
     eov = mapping["eov"]
-
-    # Taxon classes are matched exact-case against the OBIS facet values.
-    for taxon_class in eov["from_taxon_class"]:
-        if not taxon_class[:1].isupper():
-            raise _mapping_error(
-                f"taxon class {taxon_class!r} must keep its original capitalisation "
-                f"— lookup is exact-case against the OBIS facet values"
-            )
 
     # P01 codes are the 8-character upper-case tail of a NERC vocabulary URI.
     for code in eov["from_p01_code"]:
@@ -298,33 +395,6 @@ def _validate_obis_mapping(mapping):
             raise _mapping_error(
                 f"measurement term {term!r} must be plain text, not a regex — "
                 f"the matcher re.escape()s it and wraps it in word boundaries"
-            )
-
-    # Both gates index the taxon table, so a class named in one and missing
-    # from the other silently disables that gate.
-    gates = eov["gates"]
-    taxon = eov["from_taxon_class"]
-    missing = sorted(set(gates["benthic_indicator_classes"]) - set(taxon))
-    if missing:
-        raise _mapping_error(
-            f"benthic indicator classes absent from from_taxon_class: {missing}"
-        )
-    mistyped = sorted(
-        c
-        for c in gates["zooplankton"]["core_classes"]
-        if taxon.get(c) != "zooplanktonBiomassAndDiversity"
-    )
-    if mistyped:
-        raise _mapping_error(
-            f"core zooplankton classes that do not map to "
-            f"zooplanktonBiomassAndDiversity: {mistyped}"
-        )
-    for name in ("cover", "zooplankton"):
-        key = "min_fraction" if name == "cover" else "min_core_fraction"
-        fraction = gates[name][key]
-        if not isinstance(fraction, float) or not 0 < fraction < 1:
-            raise _mapping_error(
-                f"gates.{name}.{key} must be a fraction between 0 and 1, got {fraction!r}"
             )
 
     # map_obis_role_to_cioos iterates the codes for a case-insensitive retry
@@ -360,10 +430,6 @@ def _load_obis_mapping():
 _MAPPING = _load_obis_mapping()
 
 _EOV = _MAPPING["eov"]
-
-# OBIS taxonomic class name -> CIOOS EOV. Exact-key, exact-case lookup, so the
-# order of the file's entries does not matter here.
-TAXON_CLASS_TO_EOV = _EOV["from_taxon_class"]
 
 # BODC NERC P01 parameter code -> CIOOS EOV.
 MEASUREMENT_P01_TO_EOV = _EOV["from_p01_code"]
@@ -420,15 +486,33 @@ _SURFACE_UPGRADES = _GUARDS["surface_upgrades"]
 # and flagless — a blanket IGNORECASE would let lower-case tails through.
 _P01_CODE_RE = re.compile(r"/([A-Z0-9]{8})/?$")
 
-# False-positive gates. Applied in fetch_eovs_from_taxonomy in this order:
-# per-class cover fraction, then the zooplankton core gate, then the
-# benthic-indicator gate — which can retract an EOV an earlier gate added.
-_GATES = _EOV["gates"]
-COVER_EOVS = set(_GATES["cover"]["eovs"])
-COVER_EOV_MIN_FRACTION = _GATES["cover"]["min_fraction"]
-CORE_ZOOPLANKTON_CLASSES = set(_GATES["zooplankton"]["core_classes"])
-ZOO_MIN_CORE_FRACTION = _GATES["zooplankton"]["min_core_fraction"]
-BENTHIC_INDICATOR_CLASSES = set(_GATES["benthic_indicator_classes"])
+_EOV_TAXA_PATH = Path(__file__).parent.parent / "resources" / "eov_taxa.json"
+
+
+def _validate_eov_taxa(rules):
+    """Rule semantics: a taxon belongs to an EOV when the taxon or an ancestor
+    is in aphia_ids (empty = any), neither is in exclude_aphia_ids, and one of
+    its adult/unstaged WoRMS functional groups equals or sits below a listed
+    one (empty = any)."""
+    for eov, rule in rules.items():
+        unknown = set(rule) - {"aphia_ids", "exclude_aphia_ids", "functional_groups"}
+        if unknown:
+            raise ObisMappingError(f"{_EOV_TAXA_PATH.name}: {eov} has unknown keys {sorted(unknown)}")
+    return rules
+
+
+def _load_eov_taxa():
+    try:
+        with open(_EOV_TAXA_PATH, encoding="utf-8") as fh:
+            rules = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        raise ObisMappingError(
+            f"Could not load the EOV taxa rules from {_EOV_TAXA_PATH.resolve()}: {e}"
+        ) from e
+    return _validate_eov_taxa(rules)
+
+
+EOV_TAXA = _load_eov_taxa()
 
 _ROLES = _MAPPING["roles"]
 CIOOS_ROLE_CODES = set(_ROLES["valid_cioos_codes"])
@@ -617,120 +701,72 @@ def parse_extent_to_map(extent_wkt):
 
 
 
-def fetch_eovs_from_taxonomy(dataset_id):
-    """Fetch taxonomic classes for an OBIS dataset and map them to CIOOS EOVs.
+def _lineage_matches(rule, ids):
+    wanted = rule.get("aphia_ids") or []
+    return (not wanted or not ids.isdisjoint(wanted)) and ids.isdisjoint(
+        rule.get("exclude_aphia_ids") or []
+    )
 
-    Calls the OBIS facet API to get class-level taxonomy, then maps each class
-    to a CIOOS Essential Ocean Variable using TAXON_CLASS_TO_EOV.
-    Returns a deduplicated list of EOV codes. Cover-type EOVs are subject to
-    a record-fraction threshold to suppress by-catch false positives.
-    """
+
+def _groups_match(rule, groups):
+    wanted = rule.get("functional_groups") or []
+    return not wanted or any(
+        group == want or group.startswith(f"{want} > ")
+        for group in groups
+        for want in wanted
+    )
+
+
+def fetch_eovs_from_taxonomy(dataset_id):
+    """Tag an OBIS dataset with every EOV of resources/eov_taxa.json that one
+    of its taxa matches, incidental records included."""
     if not dataset_id:
         return []
 
-    # Parquet-first: read full-dataset class counts locally. On any miss/error
-    # fall back to the live OBIS facet API. The mapping/gating below is
-    # identical regardless of the acquisition source.
-    classes = _read_parquet_class_counts(dataset_id)
-    if classes is None:
+    taxa = _read_parquet_taxa(dataset_id)
+    if taxa is None:
         try:
-            response = _get_session().get(
-                OBIS_FACET_URL,
-                params={"datasetid": dataset_id, "facets": "class"},
-                timeout=_HTTP_TIMEOUT,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except (requests.RequestException, ValueError) as e:
-            logger.warning(f"Failed to fetch taxonomy facets for {dataset_id}: {e}")
+            taxa = _fetch_api_taxa(dataset_id)
+        except (requests.RequestException, ValueError, KeyError) as e:
+            logger.warning(f"Failed to fetch the taxa of {dataset_id}: {e}")
             return []
-        classes = data.get("results", {}).get("class", [])
 
-    if not classes:
-        logger.info(f"No taxonomic classes found for dataset {dataset_id}")
+    if not taxa:
+        logger.info(f"No taxa found for dataset {dataset_id}")
         return []
 
-    total_records = sum(entry.get("records", 0) or 0 for entry in classes)
-    eovs = set()
-    unmapped = []
-    for entry in classes:
-        taxon_class = entry.get("key", "")
-        eov = TAXON_CLASS_TO_EOV.get(taxon_class)
-        if not eov:
-            unmapped.append(taxon_class)
-            continue
-        records = entry.get("records", 0) or 0
-        if (
-            eov in COVER_EOVS
-            and total_records > 0
-            and records / total_records < COVER_EOV_MIN_FRACTION
-        ):
-            logger.debug(
-                f"Dataset {dataset_id}: class {taxon_class} "
-                f"({records}/{total_records} = {records / total_records:.2%}) "
-                f"below cover-EOV threshold {COVER_EOV_MIN_FRACTION:.0%}; "
-                f"skipping {eov}"
-            )
-            continue
-        eovs.add(eov)
+    candidates = {
+        aphia_id: [
+            eov
+            for eov, rule in EOV_TAXA.items()
+            if _lineage_matches(rule, {aphia_id, *lineage})
+        ]
+        for aphia_id, lineage in taxa.items()
+    }
+    groups = _map_worms(
+        _worms_functional_groups,
+        [
+            aphia_id
+            for aphia_id, eovs in candidates.items()
+            if any(EOV_TAXA[eov].get("functional_groups") for eov in eovs)
+        ],
+    )
 
-    if unmapped:
-        logger.info(
-            f"Dataset {dataset_id}: unmapped taxonomic classes: {unmapped}"
-        )
-
-    # Zooplankton gate: require core planktonic classes (Copepoda, Ostracoda,
-    # Sagittoidea, etc.) to clear ZOO_MIN_CORE_FRACTION. Gelatinous bycatch
-    # alone (Scyphozoa, Hydrozoa) is not enough.
-    if "zooplanktonBiomassAndDiversity" in eovs and total_records > 0:
-        core_records = sum(
-            (entry.get("records", 0) or 0)
-            for entry in classes
-            if entry.get("key") in CORE_ZOOPLANKTON_CLASSES
-        )
-        if core_records / total_records < ZOO_MIN_CORE_FRACTION:
-            logger.debug(
-                f"Dataset {dataset_id}: core zooplankton classes "
-                f"({core_records}/{total_records} = "
-                f"{core_records / total_records:.2%}) below threshold "
-                f"{ZOO_MIN_CORE_FRACTION:.0%}; dropping "
-                f"zooplanktonBiomassAndDiversity"
-            )
-            eovs.discard("zooplanktonBiomassAndDiversity")
-
-    # Invertebrate gate (plankton-net refinement): if zooplankton is emitted,
-    # require a benthic-indicator class for invertebrate to also emit. In a
-    # plankton net, Malacostraca/Gastropoda/Polychaeta/Bivalvia/Cephalopoda
-    # are usually larval or pelagic forms already captured under zooplankton,
-    # not a separate benthic community. A visible benthic-sessile class
-    # (echinoderm, sponge, ascidian, barnacle, etc.) is what lifts the
-    # dataset into "also sampled epifauna" territory.
-    if (
-        "zooplanktonBiomassAndDiversity" in eovs
-        and "invertebrateAbundanceAndDistribution" in eovs
-    ):
-        has_benthic = any(
-            entry.get("key") in BENTHIC_INDICATOR_CLASSES
-            and (entry.get("records", 0) or 0) > 0
-            for entry in classes
-        )
-        if not has_benthic:
-            logger.debug(
-                f"Dataset {dataset_id}: zooplankton emitted but no benthic "
-                f"indicator class present; dropping "
-                f"invertebrateAbundanceAndDistribution"
-            )
-            eovs.discard("invertebrateAbundanceAndDistribution")
-
-    # CIOOS requires at least one EOV; if we can't map any taxonomy classes
-    # (or if a dataset only contains odd/terrestrial classes), fall back to "other".
+    eovs = sorted(
+        {
+            eov
+            for aphia_id, matches in candidates.items()
+            for eov in matches
+            if _groups_match(EOV_TAXA[eov], groups.get(aphia_id, ()))
+        }
+    )
+    # CIOOS requires at least one EOV.
     if not eovs:
         logger.warning(
             f"Dataset {dataset_id}: no EOVs mapped from taxonomy; falling back to ['other']"
         )
         return ["other"]
-
-    return sorted(eovs)
+    return eovs
 
 
 def _has_emof_extension(extensions):
