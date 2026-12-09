@@ -76,7 +76,7 @@ def stub_parquet(request, monkeypatch):
     if "live" in request.keywords:
         return
     for name in (
-        "_read_parquet_class_counts",
+        "_read_parquet_taxa",
         "_read_parquet_sampling_protocols",
         "_read_parquet_measurement_pairs",
     ):
@@ -454,155 +454,133 @@ class TestFetchEovsFromMeasurements:
         assert result == ["subSurfaceTemperature"]
 
 
+# AphiaIDs used below: Gadus morhua 126436 (lineage includes Vertebrata 146419
+# and Osteichthyes 152352), Chelonia mydas 137206 (Chelonioidea 987094),
+# Calanus finmarchicus 104464 and Placopecten magellanicus 156972 (Animalia 2),
+# Zostera marina 145795 (Alismatales 153491).
+COD = (126436, (2, 1821, 146419, 1828, 152352, 293496))
+TURTLE = (137206, (2, 1821, 146419, 1828, 1838, 2689, 987094))
+CALANUS = (104464, (2, 1065, 1066))
+SCALLOP = (156972, (2, 51, 105))
+ZOSTERA = (145795, (3, 153491, 143770))
+
+GROUPS = {
+    104464: ("plankton > macroplankton", "plankton > zooplankton"),
+    156972: ("benthos",),
+}
+
+
 class TestFetchEovsFromTaxonomy:
-    """Zooplankton and cover-EOV threshold gates in fetch_eovs_from_taxonomy."""
+    """fetch_eovs_from_taxonomy applies the resources/eov_taxa.json rules."""
 
     @staticmethod
-    def _mock_facet(class_buckets):
-        resp = MagicMock()
-        resp.json.return_value = {"results": {"class": class_buckets}}
-        resp.raise_for_status.return_value = None
-        return resp
-
-    def test_zoo_emitted_when_core_classes_dominate(self):
-        buckets = [
-            {"key": "Copepoda", "records": 1000},
-            {"key": "Sagittoidea", "records": 100},
-            {"key": "Teleostei", "records": 50},
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
+    def _tag(*taxa, groups=GROUPS):
+        with patch(
+            f"{_MODULE}._read_parquet_taxa",
+            return_value={aid: (records, lineage) for (aid, lineage), records in taxa},
+        ), patch(
+            f"{_MODULE}._map_worms",
+            side_effect=lambda _fetch, ids: {i: groups[i] for i in ids if i in groups},
         ):
-            result = fetch_eovs_from_taxonomy("plankton-net")
-        assert "zooplanktonBiomassAndDiversity" in result
+            return fetch_eovs_from_taxonomy("dataset")
 
-    def test_zoo_suppressed_when_only_gelatinous_bycatch(self):
-        # Fish-dominated trawl with jellyfish bycatch — no core zoo class.
-        buckets = [
-            {"key": "Teleostei", "records": 1000},
-            {"key": "Scyphozoa", "records": 200},
-            {"key": "Hydrozoa", "records": 50},
+    def test_lineage_rules_match_any_ancestor_rank(self):
+        assert self._tag((COD, 10), (TURTLE, 10)) == [
+            "fishAbundanceAndDistribution",
+            "seaTurtlesAbundanceAndDistribution",
         ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("trawl-bycatch")
-        assert "zooplanktonBiomassAndDiversity" not in result
-        assert "fishAbundanceAndDistribution" in result
 
-    def test_zoo_suppressed_when_core_below_threshold(self):
-        # Core class present but at <5% of dataset records.
-        buckets = [
-            {"key": "Teleostei", "records": 1000},
-            {"key": "Copepoda", "records": 10},  # 1% — below threshold
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("fish-with-trace-copepods")
-        assert "zooplanktonBiomassAndDiversity" not in result
+    def test_excluded_lineage_is_not_an_invertebrate(self):
+        # Cod is in Animalia but also in the excluded Vertebrata.
+        assert "invertebrateAbundanceAndDistribution" not in self._tag((COD, 10))
 
-    def test_zoo_emitted_at_threshold(self):
-        # Core class right at 5% boundary — should pass.
-        buckets = [
-            {"key": "Teleostei", "records": 950},
-            {"key": "Copepoda", "records": 50},  # 5% exactly
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("at-threshold")
-        assert "zooplanktonBiomassAndDiversity" in result
-
-    def test_invert_suppressed_in_plankton_net_without_benthic(self):
-        # Bongo/Juday net sample: Copepoda core + larval inverts only.
-        # No benthic indicator class → invertebrate is suppressed.
-        buckets = [
-            {"key": "Copepoda", "records": 1000},
-            {"key": "Malacostraca", "records": 200},  # krill/mysids
-            {"key": "Gastropoda", "records": 150},    # pteropods
-            {"key": "Polychaeta", "records": 80},     # larval
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("plankton-net")
-        assert "zooplanktonBiomassAndDiversity" in result
-        assert "invertebrateAbundanceAndDistribution" not in result
-
-    def test_invert_kept_when_benthic_indicator_present(self):
-        # Same planktonic mix plus Echinoidea — now it's a plankton-tow
-        # that also sampled epifauna, so both EOVs stand.
-        buckets = [
-            {"key": "Copepoda", "records": 1000},
-            {"key": "Malacostraca", "records": 200},
-            {"key": "Echinoidea", "records": 30},  # benthic indicator
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("plankton-plus-epifauna")
+    def test_functional_group_rules_use_worms_traits(self):
+        result = self._tag((CALANUS, 10), (SCALLOP, 10))
         assert "zooplanktonBiomassAndDiversity" in result
         assert "invertebrateAbundanceAndDistribution" in result
 
-    def test_invert_kept_when_no_zooplankton_emitted(self):
-        # Pure benthic survey — no zoo signal, rule doesn't fire.
-        buckets = [
-            {"key": "Malacostraca", "records": 500},
-            {"key": "Gastropoda", "records": 200},
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("benthic-survey")
-        assert "invertebrateAbundanceAndDistribution" in result
-        assert "zooplanktonBiomassAndDiversity" not in result
+    def test_taxon_without_traits_matches_no_trait_rule(self):
+        # Animalia but no fetched functional groups (missing or failed).
+        assert self._tag((SCALLOP, 10), groups={}) == ["other"]
 
-    def test_fungal_and_parasitic_classes_do_not_emit_microbe(self):
-        # These were formerly mapped to microbeBiomassAndDiversity. They
-        # are dropped because fungi in OBIS include many terrestrial
-        # records and parasitic/host-bound protists aren't free-living
-        # marine microbes in the GOOS sense.
-        buckets = [
-            {"key": "Lecanoromycetes", "records": 20},   # lichens
-            {"key": "Agaricomycetes", "records": 10},    # mushrooms
-            {"key": "Conoidasida", "records": 50},       # apicomplexan parasites
-            {"key": "Labyrinthulea", "records": 30},     # slime nets
-            {"key": "Teleostei", "records": 100},        # anchor: keeps result non-empty
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("mixed-shoreline")
-        assert "microbeBiomassAndDiversity" not in result
+    def test_cover_eov_below_dataset_share_is_dropped(self):
+        # Seagrass at 1% of records: incidental, not a seagrass survey.
+        assert "seagrassCoverAndComposition" not in self._tag((COD, 99), (ZOSTERA, 1))
 
-    def test_bacterial_classes_still_emit_microbe(self):
-        # Control — genuine bacterial classes should still map.
-        buckets = [
-            {"key": "Gammaproteobacteria", "records": 500},
-            {"key": "Flavobacteria", "records": 200},
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
-        ):
-            result = fetch_eovs_from_taxonomy("microbial-survey")
-        assert "microbeBiomassAndDiversity" in result
+    def test_cover_eov_at_dataset_share_is_kept(self):
+        assert "seagrassCoverAndComposition" in self._tag((COD, 95), (ZOSTERA, 5))
 
-    def test_cnidarian_classes_map_to_invertebrate_not_hardcoral(self):
-        # Octocorallia = soft corals/sea pens. Hexacorallia includes
-        # anemones and black corals alongside Scleractinia. Neither is
-        # specific to hardCoralCoverAndComposition.
-        buckets = [
-            {"key": "Octocorallia", "records": 100},
-            {"key": "Hexacorallia", "records": 50},
-            {"key": "Anthozoa", "records": 25},
-        ]
-        with patch_obis_get(
-            return_value=self._mock_facet(buckets),
+    def test_rule_without_threshold_counts_a_single_record(self):
+        assert "seaTurtlesAbundanceAndDistribution" in self._tag((COD, 9999), (TURTLE, 1))
+
+    def test_unmatched_taxa_fall_back_to_other(self):
+        assert self._tag(((999999, (99999,)), 10)) == ["other"]
+
+    def test_failed_taxa_read_returns_nothing(self):
+        with patch(f"{_MODULE}._read_parquet_taxa", return_value=None), patch(
+            f"{_MODULE}._fetch_api_taxa", side_effect=requests.ConnectionError("down")
         ):
-            result = fetch_eovs_from_taxonomy("sea-pen-dataset")
-        assert "hardCoralCoverAndComposition" not in result
-        assert "invertebrateAbundanceAndDistribution" in result
+            assert fetch_eovs_from_taxonomy("dataset") == []
+
+
+class TestApiTaxaFallback:
+    def test_pages_the_checklist_and_takes_lineage_from_worms(self, monkeypatch):
+        monkeypatch.setattr(f"{_MODULE}._CHECKLIST_PAGE_SIZE", 2)
+        pages = [
+            {"results": [{"taxonID": 1, "records": 5}, {"taxonID": 2, "records": 7}]},
+            {"results": [{"taxonID": 3, "records": 1}]},
+        ]
+        responses = [MagicMock(**{"json.return_value": page}) for page in pages]
+        with patch_obis_get(side_effect=responses) as mock_get, patch(
+            f"{_MODULE}._map_worms", return_value={1: (10, 1), 3: (30, 3)}
+        ):
+            taxa = obis_module._fetch_api_taxa("dataset")
+        assert [c.kwargs["params"]["skip"] for c in mock_get.call_args_list] == [0, 2]
+        assert taxa == {1: (5, (10, 1)), 2: (7, ()), 3: (1, (30, 3))}
+
+
+class TestWorms:
+    @staticmethod
+    def _response(payload):
+        return MagicMock(
+            status_code=200,
+            text=json.dumps(payload),
+            **{"json.return_value": payload},
+        )
+
+    def test_functional_groups_keep_adult_and_unstaged_only(self):
+        attributes = [
+            {"measurementType": "Functional group", "measurementValue": "benthos",
+             "children": [{"measurementType": "Life stage", "measurementValue": "adult"}]},
+            {"measurementType": "Functional group",
+             "measurementValue": "plankton > zooplankton",
+             "children": [{"measurementType": "Life stage", "measurementValue": "larva"}]},
+            {"measurementType": "Functional group", "measurementValue": "nekton",
+             "children": []},
+            {"measurementType": "Body size", "measurementValue": "12"},
+        ]
+        with patch_obis_get(return_value=self._response(attributes)):
+            assert obis_module._worms_functional_groups(1) == ("benthos", "nekton")
+
+    def test_lineage_walks_the_classification_chain(self):
+        chain = {"AphiaID": 1, "child": {"AphiaID": 2, "child": {"AphiaID": 3, "child": None}}}
+        with patch_obis_get(return_value=self._response(chain)):
+            assert obis_module._worms_lineage(3) == (1, 2, 3)
+
+    def test_failed_lookups_are_left_out_and_not_cached(self, monkeypatch):
+        monkeypatch.setattr(f"{_MODULE}._WORMS_CACHE", {})
+        calls = []
+
+        def flaky(aphia_id):
+            calls.append(aphia_id)
+            if len(calls) == 1:
+                raise requests.ConnectionError("down")
+            return ("benthos",)
+
+        assert obis_module._map_worms(flaky, [7]) == {}
+        assert obis_module._map_worms(flaky, [7]) == {7: ("benthos",)}
+        assert obis_module._map_worms(flaky, [7]) == {7: ("benthos",)}
+        assert calls == [7, 7]
 
 
 class TestMapObisToCioosEovMerging:
@@ -1008,11 +986,10 @@ class TestMappingFile:
             )
         }
         emitted = (
-            set(obis_module.TAXON_CLASS_TO_EOV.values())
+            set(obis_module.EOV_TAXA)
             | set(obis_module.MEASUREMENT_P01_TO_EOV.values())
             | set(obis_module.MEASUREMENT_TEXT_TO_EOV.values())
             | set(obis_module._SURFACE_UPGRADES.values())
-            | obis_module.COVER_EOVS
             | obis_module._TEMPERATURE_EOVS
         )
         assert emitted <= vocabulary, (
@@ -1151,20 +1128,12 @@ class TestMappingFile:
     @pytest.mark.parametrize(
         "mutate,message",
         [
-            (lambda m: m["eov"]["from_taxon_class"].update({"lowercase": "other"}),
-             "capitalisation"),
             (lambda m: m["eov"]["from_p01_code"].update({"TOOLONGCODE": "oxygen"}),
              "8 upper-case"),
             (lambda m: m["eov"]["from_measurement_text"].append(
                 {"term": "Uppercase", "eov": "oxygen"}), "lower-case"),
             (lambda m: m["eov"]["from_measurement_text"].append(
                 {"term": r"\bregex\b", "eov": "oxygen"}), "plain text"),
-            (lambda m: m["eov"]["gates"]["benthic_indicator_classes"].append("Nonexistent"),
-             "absent from from_taxon_class"),
-            (lambda m: m["eov"]["gates"]["zooplankton"]["core_classes"].append("Teleostei"),
-             "do not map to"),
-            (lambda m: m["eov"]["gates"]["cover"].update({"min_fraction": 5}),
-             "fraction between 0 and 1"),
             (lambda m: m["roles"]["valid_cioos_codes"].append("AUTHOR"),
              "case-duplicates"),
             (lambda m: m.pop("templates"), "missing required section"),
@@ -1178,6 +1147,17 @@ class TestMappingFile:
         mutate(mapping)
         with pytest.raises(obis_module.ObisMappingError, match=message):
             obis_module._validate_obis_mapping(mapping)
+
+    @pytest.mark.parametrize(
+        "rule,message",
+        [
+            ({"aphia_ids": [1], "typo_ids": [2]}, "unknown keys"),
+            ({"aphia_ids": [1], "dataset_min_fraction": 5}, r"fraction in \[0, 1\)"),
+        ],
+    )
+    def test_eov_taxa_validation_rejects_broken_rules(self, rule, message):
+        with pytest.raises(obis_module.ObisMappingError, match=message):
+            obis_module._validate_eov_taxa({"fishAbundanceAndDistribution": rule})
 
     def test_unmapped_transform_and_handler_names_are_rejected(self):
         for key, value, message in [

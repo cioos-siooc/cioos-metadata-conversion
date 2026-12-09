@@ -1,0 +1,53 @@
+{
+  "phytoplanktonBiomassAndDiversity": {
+    "functional_groups": [
+      "plankton > phytoplankton",
+      "plankton > mixoplankton > Constitutive Mixoplankton"
+    ]
+  },
+  "zooplanktonBiomassAndDiversity": {
+    "functional_groups": ["plankton > zooplankton"],
+    "dataset_min_fraction": 0.05
+  },
+  "fishAbundanceAndDistribution": {
+    "aphia_ids": [1829, 1517375, 152352]
+  },
+  "seaTurtlesAbundanceAndDistribution": {
+    "aphia_ids": [987094]
+  },
+  "seabirdsAbundanceAndDistribution": {
+    "aphia_ids": [1836]
+  },
+  "marineMammalsAbundanceAndDistribution": {
+    "aphia_ids": [2688, 137085, 148736, 159017, 159502, 242598, 477316]
+  },
+  "hardCoralCoverAndComposition": {
+    "aphia_ids": [1363],
+    "dataset_min_fraction": 0.05
+  },
+  "seagrassCoverAndComposition": {
+    "aphia_ids": [153491],
+    "dataset_min_fraction": 0.05
+  },
+  "mangroveCoverAndComposition": {
+    "aphia_ids": [
+      235048, 235033, 234450, 234495, 235086, 235089, 235091, 235106, 235056,
+      235060, 235045, 235116, 235063, 235072, 235075, 235077, 235068, 234488,
+      235103
+    ],
+    "dataset_min_fraction": 0.05
+  },
+  "macroalgalCanopyCoverAndComposition": {
+    "aphia_ids": [844, 845],
+    "dataset_min_fraction": 0.05
+  },
+  "invertebrateAbundanceAndDistribution": {
+    "aphia_ids": [2],
+    "exclude_aphia_ids": [146419],
+    "functional_groups": ["benthos"],
+    "dataset_min_fraction": 0.05
+  },
+  "microbeBiomassAndDiversity": {
+    "aphia_ids": [6, 8]
+  }
+}
