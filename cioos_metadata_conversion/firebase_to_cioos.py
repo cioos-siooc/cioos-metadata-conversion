@@ -324,6 +324,7 @@ def record_json_to_yaml(record):
                     "url": contact.get("orgURL"),
                     "address": contact.get("orgAdress"),
                     "city": contact.get("orgCity"),
+                    "administrative_area": contact.get("orgProvince"),
                     "country": contact.get("orgCountry"),
                     "email": contact.get("orgEmail"),
                     "ror": contact.get("orgRor"),
