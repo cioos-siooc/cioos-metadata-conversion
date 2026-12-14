@@ -209,6 +209,9 @@ class PDC_ISO:
                 ".//gmd:deliveryPoint/gco:CharacterString", contact
             ),
             "orgCity": self.get(".//gmd:city/gco:CharacterString", contact),
+            "orgProvince": self.get(
+                ".//gmd:administrativeArea/gco:CharacterString", contact
+            ),
             "orgCountry": self.get(".//gmd:country/gco:CharacterString", contact),
             "orgEmail": self.get(
                 ".//gmd:electronicMailAddress/gco:CharacterString", contact

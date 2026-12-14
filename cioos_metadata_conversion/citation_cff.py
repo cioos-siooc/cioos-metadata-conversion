@@ -50,6 +50,7 @@ def get_cff_person(author):
             "affiliation": author.get("organization", {}).get("name"),
             "address": author.get("organization", {}).get("address"),
             "city": author.get("organization", {}).get("city"),
+            "region": author.get("organization", {}).get("administrative_area"),
             "country": _get_country_code(author.get("organization", {}).get("country")),
             "website": _fix_url(author.get("organization", {}).get("url")),
             # "ror": author["organization"].get("ror"), # not in CFF schema
@@ -63,6 +64,7 @@ def get_cff_entity(entity):
             "name": entity["organization"]["name"],
             "address": entity["organization"].get("address"),
             "city": entity["organization"].get("city"),
+            "region": entity["organization"].get("administrative_area"),
             "country": _get_country_code(entity["organization"].get("country")),
             "email": entity["organization"].get("email"),
             "website": _fix_url(entity["organization"].get("url")),
